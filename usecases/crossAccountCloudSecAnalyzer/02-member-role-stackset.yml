@@ -1,49 +1,76 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Cross-account cloudsec analyzer role trusted by an IAM user in the management account
+Description: >-
+  Generic. Read-only analyzer role for any member account, trusted by one IAM user
+  in a central account. Meant for a StackSet: no account IDs or regions are hard coded.
+  Deploy to ONE region per account (IAM is global, a second region fails on the duplicate role name).
+
 Parameters:
   ManagementAccountId:
     Type: String
-    AllowedPattern: '\d{12}'
+    AllowedPattern: '[0-9]{12}'
+    Description: Account ID where the IAM user lives. The only account-specific value, set once for the whole StackSet.
   IAMUserName:
     Type: String
     Default: dd-cloudsec-analyzer
+    AllowedPattern: '[\w+=,.@-]{1,64}'
+    Description: IAM user (in ManagementAccountId) allowed to assume this role.
   RoleName:
     Type: String
     Default: CrossAccountCloudSecAnalyzerRole
+    AllowedPattern: '[\w+=,.@-]{1,64}'
+    Description: Role name created in every account. Must match MemberRoleName in the user stack.
   KmsKeyArns:
-    Type: CommaDelimitedList
-    Description: KMS key ARNs the role may DescribeKey and Decrypt, comma separated. Use specific key ARNs, not *.
+    Type: String
+    Default: '*'
+    AllowedPattern: '^$|^\*$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[a-zA-Z0-9-]+(,arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[a-zA-Z0-9-]+)*$'
+    ConstraintDescription: Use * for all keys, full KMS key ARNs (arn:aws:kms:region:account:key/key-id) comma separated with no spaces, or leave empty for no KMS access.
+    Description: >-
+      Resource for kms:DescribeKey and kms:Decrypt. Default * allows every key, including keys in other
+      accounts (key policies still have to allow it). Or give specific key ARNs, comma separated, no spaces.
+      Empty = no KMS access.
+
+Conditions:
+  CreateKmsPolicy: !Not [!Equals [!Ref KmsKeyArns, '']]
+
 Resources:
   CrossAccountRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Ref RoleName
       AssumeRolePolicyDocument:
-        Version: "2012-10-17"
+        Version: '2012-10-17'
         Statement:
+          # Trust the central account, but only for this one user. Using the account root plus a
+          # PrincipalArn condition means the role can be created before or after the user exists.
           - Effect: Allow
             Principal:
-              AWS: !Sub "arn:aws:iam::${ManagementAccountId}:user/${IAMUserName}"
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${ManagementAccountId}:root'
             Action: sts:AssumeRole
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${ManagementAccountId}:user/${IAMUserName}'
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/ReadOnlyAccess
-        - arn:aws:iam::aws:policy/SecurityAudit
-        - arn:aws:iam::aws:policy/job-function/ViewOnlyAccess
-        - arn:aws:iam::aws:policy/AmazonGuardDutyReadOnlyAccess
-        - arn:aws:iam::aws:policy/AWSConfigUserAccess
-        - arn:aws:iam::aws:policy/AWSOrganizationsReadOnlyAccess
-        - arn:aws:iam::aws:policy/AWSSecurityHubReadOnlyAccess
-        - arn:aws:iam::aws:policy/IAMAccessAnalyzerReadOnlyAccess
-      Policies:
-        - PolicyName: KMS-decrypt-describekey
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action:
-                  - kms:DescribeKey
-                  - kms:Decrypt
-                Resource: !Ref KmsKeyArns
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/SecurityAudit'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonGuardDutyReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSConfigUserAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSOrganizationsReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSSecurityHubReadOnlyAccess'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/IAMAccessAnalyzerReadOnlyAccess'
+      Policies: !If
+        - CreateKmsPolicy
+        - - PolicyName: KMS-decrypt-describekey
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - kms:DescribeKey
+                    - kms:Decrypt
+                  Resource: !Split [',', !Ref KmsKeyArns]
+        - !Ref AWS::NoValue
+
 Outputs:
   RoleArn:
     Value: !GetAtt CrossAccountRole.Arn
