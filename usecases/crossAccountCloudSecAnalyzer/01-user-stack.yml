@@ -1,0 +1,58 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: IAM user in the management account that can assume the cloudsec analyzer role in any member account
+Parameters:
+  UserName:
+    Type: String
+    Default: dd-cloudsec-analyzer
+  MemberRoleName:
+    Type: String
+    Default: CrossAccountCloudSecAnalyzerRole
+    Description: Name of the role (same in every member account) that this user can assume. Must match the member role stack.
+  KmsKeyArns:
+    Type: CommaDelimitedList
+    Description: KMS key ARNs the user may DescribeKey and Decrypt, comma separated. Use specific key ARNs, not *.
+Resources:
+  CrossAccountUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Ref UserName
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/ReadOnlyAccess
+        - arn:aws:iam::aws:policy/SecurityAudit
+        - arn:aws:iam::aws:policy/job-function/ViewOnlyAccess
+        - arn:aws:iam::aws:policy/AmazonGuardDutyReadOnlyAccess
+        - arn:aws:iam::aws:policy/AWSConfigUserAccess
+        - arn:aws:iam::aws:policy/AWSOrganizationsReadOnlyAccess
+        - arn:aws:iam::aws:policy/AWSSecurityHubReadOnlyAccess
+        - arn:aws:iam::aws:policy/IAMAccessAnalyzerReadOnlyAccess
+  AssumeRolePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: AllowAssumeCrossAccountRole
+      Users:
+        - !Ref CrossAccountUser
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Resource: !Sub "arn:aws:iam::*:role/${MemberRoleName}"
+  KmsDecryptDescribeKeyPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: KMS-decrypt-describekey
+      Users:
+        - !Ref CrossAccountUser
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:DescribeKey
+              - kms:Decrypt
+            Resource: !Ref KmsKeyArns
+Outputs:
+  UserName:
+    Value: !Ref CrossAccountUser
+  UserArn:
+    Value: !GetAtt CrossAccountUser.Arn

@@ -1,0 +1,49 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cross-account cloudsec analyzer role trusted by an IAM user in the management account
+Parameters:
+  ManagementAccountId:
+    Type: String
+    AllowedPattern: '\d{12}'
+  IAMUserName:
+    Type: String
+    Default: dd-cloudsec-analyzer
+  RoleName:
+    Type: String
+    Default: CrossAccountCloudSecAnalyzerRole
+  KmsKeyArns:
+    Type: CommaDelimitedList
+    Description: KMS key ARNs the role may DescribeKey and Decrypt, comma separated. Use specific key ARNs, not *.
+Resources:
+  CrossAccountRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${ManagementAccountId}:user/${IAMUserName}"
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/ReadOnlyAccess
+        - arn:aws:iam::aws:policy/SecurityAudit
+        - arn:aws:iam::aws:policy/job-function/ViewOnlyAccess
+        - arn:aws:iam::aws:policy/AmazonGuardDutyReadOnlyAccess
+        - arn:aws:iam::aws:policy/AWSConfigUserAccess
+        - arn:aws:iam::aws:policy/AWSOrganizationsReadOnlyAccess
+        - arn:aws:iam::aws:policy/AWSSecurityHubReadOnlyAccess
+        - arn:aws:iam::aws:policy/IAMAccessAnalyzerReadOnlyAccess
+      Policies:
+        - PolicyName: KMS-decrypt-describekey
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:DescribeKey
+                  - kms:Decrypt
+                Resource: !Ref KmsKeyArns
+Outputs:
+  RoleArn:
+    Value: !GetAtt CrossAccountRole.Arn
