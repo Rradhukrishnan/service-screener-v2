@@ -1,0 +1,224 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Generic. Daily Lambda in the management account that checks IAM access key age in
+  every member account (through the member role) and sends plain text alerts by SNS.
+  First alert on day 75, then daily from day 85 to day 90. Alerts only, it does not
+  disable or delete keys.
+
+Parameters:
+  LambdaRoleName:
+    Type: String
+    Default: AccessKeyAgeAlertLambdaRole
+    AllowedPattern: '[\w+=,.@-]{1,64}'
+    Description: Execution role name. Must match LambdaRoleName in the member role StackSet.
+  MemberRoleName:
+    Type: String
+    Default: AccessKeyAgeAlertReadRole
+    AllowedPattern: '[\w+=,.@-]{1,64}'
+    Description: Role in each member account. Must match RoleName in the member role StackSet.
+  AccountIds:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9]{12}(,[0-9]{12})*$'
+    ConstraintDescription: 12-digit account IDs, comma separated, no spaces.
+    Description: Accounts to check, comma separated. Leave empty to check every ACTIVE account in the organization.
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email to subscribe to the alert topic (must confirm the subscription email). Leave empty to add subscribers later.
+  ScheduleExpression:
+    Type: String
+    Default: 'cron(30 3 * * ? *)'
+    Description: When the check runs (UTC). Default 03:30 UTC = 09:00 IST, daily.
+  FirstNoticeDay:
+    Type: Number
+    Default: 75
+    MinValue: 1
+    Description: Key age (days) for the first, one-time alert.
+  DailyFromDay:
+    Type: Number
+    Default: 85
+    MinValue: 1
+    Description: Key age (days) from which an alert is sent every day.
+  MaxAgeDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Key age (days) when the key is disabled. Daily alerts stop after this day.
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: access-key-age-alert
+      DisplayName: AWS Access Key Expiry
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref LambdaRoleName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: AccessKeyAgeAlert
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::*:role/${MemberRoleName}'
+              - Effect: Allow
+                Action: organizations:ListAccounts
+                Resource: '*'
+              # The management account itself is checked with the Lambda's own role.
+              - Effect: Allow
+                Action:
+                  - iam:ListUsers
+                  - iam:ListAccessKeys
+                Resource: '*'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  AlertFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: access-key-age-alert
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 900
+      MemorySize: 256
+      Environment:
+        Variables:
+          MEMBER_ROLE_NAME: !Ref MemberRoleName
+          TOPIC_ARN: !Ref AlertTopic
+          ACCOUNT_IDS: !Ref AccountIds
+          FIRST_NOTICE_DAY: !Ref FirstNoticeDay
+          DAILY_FROM_DAY: !Ref DailyFromDay
+          MAX_AGE_DAYS: !Ref MaxAgeDays
+      Code:
+        ZipFile: |
+          import os
+          import datetime as dt
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ROLE = os.environ['MEMBER_ROLE_NAME']
+          TOPIC = os.environ['TOPIC_ARN']
+          ACCTS = [a.strip() for a in os.environ.get('ACCOUNT_IDS', '').split(',') if a.strip()]
+          FIRST = int(os.environ['FIRST_NOTICE_DAY'])
+          DAILY = int(os.environ['DAILY_FROM_DAY'])
+          MAXD = int(os.environ['MAX_AGE_DAYS'])
+          CONTACT = '"AWS Managed Services Customers DL" <aws-ms-support@quadrasystems.net>'
+          sts = boto3.client('sts')
+          sns = boto3.client('sns')
+
+
+          def accounts():
+              if ACCTS:
+                  return [(a, a) for a in ACCTS]
+              out = []
+              for p in boto3.client('organizations').get_paginator('list_accounts').paginate():
+                  out += [(a['Id'], a['Name']) for a in p['Accounts'] if a['Status'] == 'ACTIVE']
+              return out
+
+
+          def iam_for(acct, me):
+              if acct == me:
+                  return boto3.client('iam')
+              c = sts.assume_role(RoleArn='arn:aws:iam::%s:role/%s' % (acct, ROLE),
+                                  RoleSessionName='AccessKeyAgeAlert')['Credentials']
+              return boto3.client('iam', aws_access_key_id=c['AccessKeyId'],
+                                  aws_secret_access_key=c['SecretAccessKey'],
+                                  aws_session_token=c['SessionToken'])
+
+
+          def alert(acct, name, user, key, created, age):
+              left = MAXD - age
+              when = 'TODAY' if left <= 0 else 'in %d day(s)' % left
+              off = (created + dt.timedelta(days=MAXD)).strftime('%Y-%m-%d')
+              subj = 'ACTION REQUIRED: AWS access key disabled %s - %s %s' % (when, acct, user)
+              msg = '\n'.join([
+                  '*** ACTION REQUIRED: AWS ACCESS KEY EXPIRING ***', '',
+                  'Account     : %s (%s)' % (acct, name),
+                  'IAM user    : %s' % user,
+                  'Access key  : %s' % key,
+                  'Created     : %s' % created.strftime('%Y-%m-%d'),
+                  'Key age     : %d days' % age,
+                  'Disabled on : %s (day %d) - %s' % (off, MAXD, when), '',
+                  'WARNING: This key will be DISABLED on day %d if it is not rotated.' % MAXD,
+                  'Any application or PRODUCTION workload using this key will STOP WORKING.', '',
+                  'To get a new access key, email:', CONTACT,
+                  'Include the account ID, IAM user and access key ID above.'])
+              sns.publish(TopicArn=TOPIC, Subject=subj[:100], Message=msg)
+
+
+          def lambda_handler(event, context):
+              me = sts.get_caller_identity()['Account']
+              now = dt.datetime.now(dt.timezone.utc)
+              sent, errors = 0, []
+              for acct, name in accounts():
+                  try:
+                      iam = iam_for(acct, me)
+                      for page in iam.get_paginator('list_users').paginate():
+                          for u in page['Users']:
+                              keys = iam.list_access_keys(UserName=u['UserName'])['AccessKeyMetadata']
+                              for k in keys:
+                                  age = (now - k['CreateDate']).days
+                                  if k['Status'] == 'Active' and (age == FIRST or DAILY <= age <= MAXD):
+                                      alert(acct, name, u['UserName'], k['AccessKeyId'], k['CreateDate'], age)
+                                      sent += 1
+                  except ClientError as e:
+                      errors.append('%s: %s' % (acct, e.response['Error']['Code']))
+              if errors:
+                  sns.publish(TopicArn=TOPIC, Subject='AccessKeyAgeAlert: %d account(s) not checked' % len(errors),
+                              Message='These accounts could not be checked:\n' + '\n'.join(errors))
+              result = {'alerts_sent': sent, 'errors': errors}
+              print(result)
+              return result
+
+  DailySchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Daily access key age check
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt AlertFunction.Arn
+          Id: AccessKeyAgeAlert
+
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailySchedule.Arn
+
+Outputs:
+  FunctionName:
+    Value: !Ref AlertFunction
+  TopicArn:
+    Value: !Ref AlertTopic
+    Description: Subscribe more emails here (SNS console > Subscriptions).
+  LambdaRoleArn:
+    Value: !GetAtt LambdaRole.Arn

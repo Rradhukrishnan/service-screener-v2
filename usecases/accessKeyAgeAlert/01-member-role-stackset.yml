@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Generic. Read-only role in each member account that lets the access key age alert
+  Lambda (in the management account) list IAM users and their access keys.
+  Deploy as a StackSet to ONE region per account (IAM is global).
+
+Parameters:
+  ManagementAccountId:
+    Type: String
+    AllowedPattern: '[0-9]{12}'
+    Description: Account ID where the alert Lambda runs.
+  LambdaRoleName:
+    Type: String
+    Default: AccessKeyAgeAlertLambdaRole
+    AllowedPattern: '[\w+=,.@-]{1,64}'
+    Description: Execution role name of the Lambda. Must match LambdaRoleName in the Lambda stack.
+  RoleName:
+    Type: String
+    Default: AccessKeyAgeAlertReadRole
+    AllowedPattern: '[\w+=,.@-]{1,64}'
+    Description: Role name created in every account. Must match MemberRoleName in the Lambda stack.
+
+Resources:
+  AccessKeyReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Only the alert Lambda's role may assume this. Root + PrincipalArn condition
+          # lets this role be created before or after the Lambda stack.
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${ManagementAccountId}:root'
+            Action: sts:AssumeRole
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${ManagementAccountId}:role/${LambdaRoleName}'
+      Policies:
+        - PolicyName: ListUsersAndAccessKeys
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:ListUsers
+                  - iam:ListAccessKeys
+                Resource: '*'
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt AccessKeyReadRole.Arn
