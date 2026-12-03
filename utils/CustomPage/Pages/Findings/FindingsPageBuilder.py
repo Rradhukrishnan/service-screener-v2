@@ -1,3 +1,4 @@
+import html
 import json
 import os
 from utils.CustomPage.CustomPageBuilder import CustomPageBuilder
@@ -82,7 +83,7 @@ class FindingsPageBuilder(CustomPageBuilder):
             return ''
 
         for title in columnTitles:
-            tableHTMLList.append("<th>" + title + "</th>")
+            tableHTMLList.append("<th>" + html.escape(str(title)) + "</th>")
         tableHTMLList.append("</tr></thead>")
         
         tableHTMLList.append("<tbody>")
@@ -104,7 +105,8 @@ class FindingsPageBuilder(CustomPageBuilder):
                     
                     tableHTMLList.append("<tr><td>" + sheetName + "</td>")
                     for j in range (1, ws.max_column + 1):
-                        tableHTMLList.append("<td>" + ws.cell(row=i, column=j).value + "</td>")
+                        cellValue = ws.cell(row=i, column=j).value
+                        tableHTMLList.append("<td>" + ('' if cellValue is None else html.escape(str(cellValue))) + "</td>")
                     tableHTMLList.append("</tr>")
         
         tableHTMLList.append("</tbody></table>")
